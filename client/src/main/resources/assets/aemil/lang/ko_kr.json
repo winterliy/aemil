@@ -7,4 +7,7 @@
   "screen.aemil.zoom.default": "기본 확대: %s",
   "screen.aemil.zoom.minimum": "최소 확대: %s",
   "screen.aemil.zoom.maximum": "최대 확대: %s"
+  ,"screen.aemil.brightness.settings": "Aemil 밝기"
+  ,"screen.aemil.brightness.title": "Aemil 밝기"
+  ,"screen.aemil.brightness.value": "밝기: %s"
 }

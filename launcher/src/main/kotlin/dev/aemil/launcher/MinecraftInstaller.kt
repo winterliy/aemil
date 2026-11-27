@@ -23,6 +23,8 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipFile
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.imageio.ImageIO
 
@@ -41,8 +43,10 @@ internal data class InstalledProfile(
 internal data class NativeLibrary(val jar: Path, val exclusions: Set<String>)
 
 internal object MinecraftInstaller {
+    const val AEMIL_LOADER_VERSION = "2.1"
     private const val MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
     private const val FABRIC_META_URL = "https://meta.fabricmc.net/v2/versions/loader"
+    private const val LEGACY_FABRIC_META_URL = "https://meta.legacyfabric.net/v2/versions/loader"
     private const val FABRIC_MAVEN = "https://maven.fabricmc.net"
     private val http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()
     internal val operatingSystem: String by lazy {
@@ -55,7 +59,8 @@ internal object MinecraftInstaller {
         }
     }
 
-    fun install(gameVersion: String, progress: (String, Int, Int) -> Unit): InstalledProfile {
+    @JvmOverloads
+    fun install(gameVersion: String, progress: (String, Int, Int) -> Unit, registerVanillaProfile: Boolean = true, requestedLoaderVersion: String? = null): InstalledProfile {
         AemilPaths.ensureLayout()
         progress("Fetching Minecraft $gameVersion metadata", 0, 1)
         val manifest = getJson(URI.create(MANIFEST_URL))
@@ -72,15 +77,21 @@ internal object MinecraftInstaller {
             ?: error("Minecraft $gameVersion has no client download")
         val clientPath = vanillaDir.resolve("$gameVersion.jar")
 
-        progress("Finding a stable Aemil Loader for $gameVersion", 0, 1)
-        val loaders = getJsonArray(URI.create("$FABRIC_META_URL/$gameVersion"))
-        val loader = loaders.firstOrNull { it.asJsonObject.getAsJsonObject("loader").get("stable")?.asBoolean == true }
+        progress("Finding a stable Aemil Profile for $gameVersion", 0, 1)
+        val legacyFabric = isLegacyFabricVersion(gameVersion)
+        val loaderMetaUrl = if (legacyFabric) LEGACY_FABRIC_META_URL else FABRIC_META_URL
+        val loaders = getJsonArray(URI.create("$loaderMetaUrl/$gameVersion"))
+        val loader = loaders.firstOrNull {
+            val candidate = it.asJsonObject.getAsJsonObject("loader")
+            if (requestedLoaderVersion == null) candidate.get("stable")?.asBoolean == true
+            else candidate.get("version")?.asString == requestedLoaderVersion
+        }
             ?.asJsonObject?.getAsJsonObject("loader")?.get("version")?.asString
-            ?: error("No stable Aemil Loader is available for Minecraft $gameVersion")
-        val fabricProfile = getJson(URI.create("$FABRIC_META_URL/$gameVersion/$loader/profile/json"))
+            ?: error("Fabric Loader ${requestedLoaderVersion ?: "stable"} is unavailable for Minecraft $gameVersion")
+        val fabricProfile = getJson(URI.create("$loaderMetaUrl/$gameVersion/$loader/profile/json"))
         installFabricLoaderResource(gameVersion, loader)
         val fabricProfileId = fabricProfile.get("id")?.asString ?: error("Loader profile did not include an ID")
-        val profileId = fabricProfileId.replaceFirst("fabric-loader-", "aemil-loader-")
+        val profileId = "aemil-profile-$AEMIL_LOADER_VERSION-$gameVersion"
         fabricProfile.addProperty("id", profileId)
         val fabricDir = AemilPaths.minecraftRoot.resolve("versions").resolve(profileId)
         Files.createDirectories(fabricDir)
@@ -98,10 +109,7 @@ internal object MinecraftInstaller {
         val loggingFile = vanilla.getAsJsonObject("logging")?.getAsJsonObject("client")?.getAsJsonObject("file")
         val loggingConfigPath = loggingFile?.let { AemilPaths.minecraftRoot.resolve("assets/log_configs/${it.get("id").asString}") }
 
-        val libraries = sequenceOf(vanilla.getAsJsonArray("libraries"), fabricProfile.getAsJsonArray("libraries"))
-            .filterNotNull()
-            .flatMap { it.asSequence().map(JsonElement::getAsJsonObject) }
-            .toList()
+        val libraries = mergeLibraries(vanilla.getAsJsonArray("libraries"), fabricProfile.getAsJsonArray("libraries"))
         val artifacts = libraries.mapNotNull(::artifactFor)
         val natives = libraries.mapNotNull { library -> nativeFor(library) }
         val objects = assetIndex.getAsJsonObject("objects").entrySet().map { it.value.asJsonObject }
@@ -138,14 +146,63 @@ internal object MinecraftInstaller {
             pool.shutdownNow()
         }
 
-        materializeLegacyAssets(assetIndex, gameVersion, assetIndexInfo.get("map_to_resources")?.asBoolean == true)
+        materializeLegacyAssets(assetIndex, assetIndexName, gameVersion, assetIndexInfo.get("map_to_resources")?.asBoolean == true)
 
         val installedNatives = natives.map { (download, exclusions) -> NativeLibrary(download.target, exclusions) }
         AemilPaths.ensureGameLayout(gameVersion)
-        installFabricApi(gameVersion)
+        if (gameVersion != "26.3") installFabricApi(gameVersion)
         AemilPaths.synchronizeUserMods(gameVersion)
-        registerLauncherProfile(gameVersion, profileId, assetIndex, clientPath)
+        writeOwnProfile(gameVersion, loader, profileId)
+        if (requestedLoaderVersion == null) writeOwnProfile(gameVersion, null, profileId)
+        if (registerVanillaProfile) registerLauncherProfile(gameVersion, profileId, assetIndex, clientPath)
         return InstalledProfile(gameVersion, versionEntry.get("type").asString, loader, profileId, profilePath, clientPath, assetIndex, loggingConfigPath, installedNatives)
+    }
+
+    @JvmOverloads
+    fun findInstalled(gameVersion: String, loaderVersion: String? = null): InstalledProfile? {
+        val ownProfile = ownProfilePath(gameVersion, loaderVersion)
+        val profileId = if (Files.exists(ownProfile)) {
+            Files.newBufferedReader(ownProfile).use { JsonParser.parseReader(it).asJsonObject.get("profileId")?.asString }
+        } else {
+            val profilesPath = AemilPaths.minecraftRoot.resolve("launcher_profiles.json")
+            if (Files.notExists(profilesPath)) return null
+            val profiles = Files.newBufferedReader(profilesPath).use { JsonParser.parseReader(it).asJsonObject }.getAsJsonObject("profiles")
+            profiles?.getAsJsonObject("Aemil Profile $gameVersion")?.get("lastVersionId")?.asString
+        } ?: return null
+        if (!profileId.startsWith("aemil-profile-$AEMIL_LOADER_VERSION-") || Path.of(profileId).fileName.toString() != profileId) return null
+        if (loaderVersion != null && profileId != "aemil-profile-$AEMIL_LOADER_VERSION-$gameVersion") return null
+        val profilePath = AemilPaths.minecraftRoot.resolve("versions/$profileId/$profileId.json")
+        val vanillaPath = AemilPaths.minecraftRoot.resolve("versions/$gameVersion/$gameVersion.json")
+        val clientPath = AemilPaths.minecraftRoot.resolve("versions/$gameVersion/$gameVersion.jar")
+        if (listOf(profilePath, vanillaPath, clientPath).any(Files::notExists)) return null
+        val vanilla = Files.newBufferedReader(vanillaPath).use { JsonParser.parseReader(it).asJsonObject }
+        val fabric = Files.newBufferedReader(profilePath).use { JsonParser.parseReader(it).asJsonObject }
+        val assetIndexInfo = vanilla.getAsJsonObject("assetIndex") ?: return null
+        val assetIndexPath = AemilPaths.minecraftRoot.resolve("assets/indexes/${assetIndexInfo.get("id").asString}.json")
+        if (Files.notExists(assetIndexPath)) return null
+        val assetIndex = Files.newBufferedReader(assetIndexPath).use { JsonParser.parseReader(it).asJsonObject }
+        val natives = mergeLibraries(vanilla.getAsJsonArray("libraries"), fabric.getAsJsonArray("libraries"))
+            .mapNotNull(::nativeFor).map { (download, exclusions) -> NativeLibrary(download.target, exclusions) }
+        if (natives.any { Files.notExists(it.jar) }) return null
+        val loggingFile = vanilla.getAsJsonObject("logging")?.getAsJsonObject("client")?.getAsJsonObject("file")
+        val loggingPath = loggingFile?.let { AemilPaths.minecraftRoot.resolve("assets/log_configs/${it.get("id").asString}") }
+        val loader = AEMIL_LOADER_VERSION
+        return InstalledProfile(gameVersion, vanilla.get("type")?.asString ?: "release", loader, profileId,
+            profilePath, clientPath, assetIndex, loggingPath, natives)
+    }
+
+    private fun ownProfilePath(gameVersion: String, loaderVersion: String?): Path {
+        require(gameVersion.matches(Regex("[A-Za-z0-9._+\\-]+")) && (loaderVersion == null || loaderVersion.matches(Regex("[A-Za-z0-9._+\\-]+")))) { "Invalid profile version" }
+        return if (loaderVersion == null) AemilPaths.root.resolve("profiles/$gameVersion.json")
+        else AemilPaths.root.resolve("profiles/$gameVersion/$loaderVersion.json")
+    }
+
+    private fun writeOwnProfile(gameVersion: String, loaderVersion: String?, profileId: String) {
+        val target = ownProfilePath(gameVersion, loaderVersion)
+        Files.createDirectories(target.parent)
+        val temporary = target.resolveSibling("${target.fileName}.tmp")
+        Files.writeString(temporary, JsonObject().apply { addProperty("profileId", profileId) }.toString())
+        Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
     }
 
     private fun registerLauncherProfile(gameVersion: String, profileId: String, assetIndex: JsonObject, clientPath: Path) {
@@ -156,7 +213,7 @@ internal object MinecraftInstaller {
             JsonObject()
         }
         val profiles = root.getAsJsonObject("profiles") ?: JsonObject().also { root.add("profiles", it) }
-        val profileName = "Aemil Loader $gameVersion"
+        val profileName = "Aemil Profile $gameVersion"
         val legacyProfile = profiles.remove("Aemil Fabric $gameVersion")?.asJsonObject
         val profile = profiles.getAsJsonObject(profileName) ?: legacyProfile ?: JsonObject().also { created ->
             val now = Instant.now().toString()
@@ -167,7 +224,7 @@ internal object MinecraftInstaller {
         profile.addProperty("name", profileName)
         profiles.add(profileName, profile)
         profile.addProperty("lastVersionId", profileId)
-        profile.addProperty("gameDir", AemilPaths.gameDirectory(gameVersion).toAbsolutePath().toString())
+        profile.addProperty("gameDir", AemilPaths.minecraftRoot.toAbsolutePath().toString())
         profile.addProperty("lastUsed", Instant.now().toString())
         wheatIcon(assetIndex, clientPath)?.let { profile.addProperty("icon", it) }
         val temporary = launcherProfiles.resolveSibling("${launcherProfiles.fileName}.tmp")
@@ -204,7 +261,7 @@ internal object MinecraftInstaller {
     }
 
     private fun installFabricApi(gameVersion: String) {
-        val destinationDir = AemilPaths.gameDirectory(gameVersion).resolve("mods")
+        val destinationDir = AemilPaths.root.resolve("mods")
         Files.createDirectories(destinationDir)
         val destination = destinationDir.resolve("fabric-api.jar")
         val embedded = MinecraftInstaller::class.java.getResourceAsStream("/builtin/fabric/$gameVersion/fabric-api.jar")
@@ -213,7 +270,11 @@ internal object MinecraftInstaller {
             return
         }
 
-        val metadataRequest = HttpRequest.newBuilder(URI.create("$FABRIC_MAVEN/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml")).GET().build()
+        val legacy = isLegacyFabricVersion(gameVersion)
+        val maven = if (legacy) "https://maven.legacyfabric.net" else FABRIC_MAVEN
+        val apiPath = if (legacy) "net/legacyfabric/legacy-fabric-api/legacy-fabric-api" else "net/fabricmc/fabric-api/fabric-api"
+        val artifactName = if (legacy) "legacy-fabric-api" else "fabric-api"
+        val metadataRequest = HttpRequest.newBuilder(URI.create("$maven/$apiPath/maven-metadata.xml")).GET().build()
         val metadataResponse = http.send(metadataRequest, HttpResponse.BodyHandlers.ofString())
         check(metadataResponse.statusCode() in 200..299) { "Could not find Fabric API versions (${metadataResponse.statusCode()})" }
         val factory = DocumentBuilderFactory.newInstance().apply {
@@ -227,20 +288,87 @@ internal object MinecraftInstaller {
             .filter { it.substringAfter('+', "") == gameVersion }
         val apiVersion = compatible.maxWithOrNull { left, right -> compareFabricApiVersions(left, right) }
             ?: error("No Fabric API build is published for Minecraft $gameVersion")
-        val relativePath = "net/fabricmc/fabric-api/fabric-api/$apiVersion/fabric-api-$apiVersion.jar"
-        val artifactUri = URI.create("$FABRIC_MAVEN/$relativePath")
-        val checksumRequest = HttpRequest.newBuilder(URI.create("$FABRIC_MAVEN/$relativePath.sha1")).GET().build()
+        val relativePath = "$apiPath/$apiVersion/$artifactName-$apiVersion.jar"
+        val artifactUri = URI.create("$maven/$relativePath")
+        val checksumRequest = HttpRequest.newBuilder(URI.create("$maven/$relativePath.sha1")).GET().build()
         val checksumResponse = http.send(checksumRequest, HttpResponse.BodyHandlers.ofString())
         check(checksumResponse.statusCode() in 200..299) { "Could not verify Fabric API $apiVersion checksum (${checksumResponse.statusCode()})" }
         val checksum = checksumResponse.body().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
         check(checksum.matches(Regex("[0-9a-fA-F]{40}"))) { "Fabric API $apiVersion returned an invalid SHA-1 checksum" }
         val temporary = destination.resolveSibling("${destination.fileName}.tmp")
         download(Download(artifactUri.toString(), temporary, checksum))
+        if (legacy) bundleLegacyApiModules(maven, apiPath, apiVersion, temporary, factory)
         try {
             Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
             Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING)
         }
+    }
+
+    private fun bundleLegacyApiModules(maven: String, apiPath: String, apiVersion: String, apiJar: Path, factory: DocumentBuilderFactory) {
+        val pomUrl = "$maven/$apiPath/$apiVersion/legacy-fabric-api-$apiVersion.pom"
+        val response = http.send(HttpRequest.newBuilder(URI.create(pomUrl)).GET().build(), HttpResponse.BodyHandlers.ofString())
+        check(response.statusCode() in 200..299) { "Could not download Legacy Fabric API dependency metadata (${response.statusCode()})" }
+        val pom = factory.newDocumentBuilder().parse(ByteArrayInputStream(response.body().toByteArray()))
+        val dependencies = pom.getElementsByTagName("dependency")
+        val modules = (0 until dependencies.length).map { dependencies.item(it) as org.w3c.dom.Element }.map { dependency ->
+            fun field(name: String) = dependency.getElementsByTagName(name).item(0)?.textContent.orEmpty()
+            val group = field("groupId")
+            val name = field("artifactId")
+            val version = field("version")
+            require(group == "net.legacyfabric.legacy-fabric-api" && name.matches(Regex("[a-zA-Z0-9_.-]+")) && version.matches(Regex("[a-zA-Z0-9_.+\\-]+"))) {
+                "Unsupported Legacy Fabric API dependency: $group:$name:$version"
+            }
+            Triple(group, name, version)
+        }
+        check(modules.isNotEmpty()) { "Legacy Fabric API has no published module dependencies" }
+        val cache = AemilPaths.root.resolve("builtin-mods/legacy-api-cache")
+        Files.createDirectories(cache)
+        val executor = Executors.newFixedThreadPool(8)
+        val downloaded = try {
+            modules.map { (group, name, version) -> executor.submit<Pair<String, Path>> {
+                val file = "$name-$version.jar"
+                val relative = "${group.replace('.', '/')}/$name/$version/$file"
+                val checksumResponse = http.send(HttpRequest.newBuilder(URI.create("$maven/$relative.sha1")).GET().build(), HttpResponse.BodyHandlers.ofString())
+                check(checksumResponse.statusCode() in 200..299) { "Cannot verify Legacy Fabric module $name" }
+                val sha1 = checksumResponse.body().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                check(sha1.matches(Regex("[0-9a-fA-F]{40}"))) { "Invalid checksum for Legacy Fabric module $name" }
+                val target = cache.resolve(file)
+                download(Download("$maven/$relative", target, sha1))
+                file to target
+            } }.map { it.get() }
+        } finally {
+            executor.shutdownNow()
+        }
+        val bundled = apiJar.resolveSibling("${apiJar.fileName}.bundled")
+        ZipFile(apiJar.toFile()).use { original ->
+            val metadataEntry = original.getEntry("fabric.mod.json") ?: error("Legacy Fabric API has no mod metadata")
+            val metadata = original.getInputStream(metadataEntry).use { JsonParser.parseReader(it.reader()).asJsonObject }
+            val nested = metadata.getAsJsonArray("jars") ?: JsonArray().also { metadata.add("jars", it) }
+            ZipOutputStream(Files.newOutputStream(bundled)).use { output ->
+                original.entries().asSequence().filterNot { it.name == "fabric.mod.json" }.forEach { entry ->
+                    output.putNextEntry(ZipEntry(entry.name))
+                    if (!entry.isDirectory) original.getInputStream(entry).use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+                downloaded.forEach { (name, path) ->
+                    val nestedPath = "META-INF/jars/$name"
+                    nested.add(JsonObject().also { it.addProperty("file", nestedPath) })
+                    output.putNextEntry(ZipEntry(nestedPath))
+                    Files.newInputStream(path).use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+                output.putNextEntry(ZipEntry("fabric.mod.json"))
+                output.write(metadata.toString().toByteArray(Charsets.UTF_8))
+                output.closeEntry()
+            }
+        }
+        Files.move(bundled, apiJar, StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    private fun isLegacyFabricVersion(version: String): Boolean {
+        val parts = version.split('.')
+        return parts.size >= 2 && parts[0] == "1" && (parts[1].toIntOrNull() ?: Int.MAX_VALUE) < 14
     }
 
     private fun compareFabricApiVersions(left: String, right: String): Int {
@@ -283,6 +411,8 @@ internal object MinecraftInstaller {
                 artifact.get("sha1")?.asString,
             )
         }
+        // Libraries that only publish native classifiers have no base JAR to download.
+        if (downloads != null || library.has("natives")) return null
         val name = library.get("name")?.asString ?: return null
         val (path, _) = mavenPath(name)
         val base = library.get("url")?.asString ?: "https://libraries.minecraft.net/"
@@ -290,6 +420,22 @@ internal object MinecraftInstaller {
     }
 
     internal fun isLibraryAllowed(library: JsonObject): Boolean = allowed(library)
+
+    internal fun mergeLibraries(vararg groups: JsonArray?): List<JsonObject> {
+        val selected = linkedMapOf<String, JsonObject>()
+        groups.filterNotNull().forEach { libraries -> libraries.forEach libraryLoop@ { entry ->
+            val library = entry.asJsonObject
+            if (!allowed(library)) return@libraryLoop
+            val coordinate = library.get("name")?.asString ?: return@libraryLoop
+            val parts = coordinate.substringBefore('@').split(':')
+            require(parts.size >= 3) { "Invalid Maven coordinate: $coordinate" }
+            val classifier = parts.getOrNull(3).orEmpty()
+            val extension = coordinate.substringAfter('@', "jar")
+            val key = "${parts[0]}:${parts[1]}:$classifier@$extension"
+            selected[key] = library
+        } }
+        return selected.values.toList()
+    }
 
     internal fun libraryPath(library: JsonObject): Path? {
         val artifact = library.getAsJsonObject("downloads")?.getAsJsonObject("artifact")
@@ -336,12 +482,14 @@ internal object MinecraftInstaller {
         rules.forEach { element ->
             val rule = element.asJsonObject
             val os = rule.getAsJsonObject("os")
-            val matches = os == null || (
+            val osMatches = os == null || (
                 (os.get("name") == null || os.get("name").asString == operatingSystem) &&
                     (os.get("arch") == null || os.get("arch").asString.toRegex().containsMatchIn(System.getProperty("os.arch"))) &&
                     (os.get("version") == null || os.get("version").asString.toRegex().containsMatchIn(System.getProperty("os.version")))
                 )
-            if (matches) result = rule.get("action")?.asString == "allow"
+            // Aemil currently enables no optional launcher features (demo, quick play, custom resolution).
+            val featuresMatch = rule.getAsJsonObject("features")?.entrySet()?.all { !it.value.asBoolean } ?: true
+            if (osMatches && featuresMatch) result = rule.get("action")?.asString == "allow"
         }
         return result
     }
@@ -351,21 +499,21 @@ internal object MinecraftInstaller {
         return Files.newBufferedReader(target).use { JsonParser.parseReader(it).asJsonObject }
     }
 
-    private fun materializeLegacyAssets(assetIndex: JsonObject, gameVersion: String, mapToResources: Boolean) {
-        val virtualName = assetIndex.get("virtual")?.asString
+    private fun materializeLegacyAssets(assetIndex: JsonObject, assetIndexName: String, gameVersion: String, mapToResources: Boolean) {
         val mapAssetsToResources = mapToResources || assetIndex.get("map_to_resources")?.asBoolean == true
+        val virtualName = if (assetIndex.get("virtual")?.asBoolean == true || mapAssetsToResources) assetIndexName else null
         if (virtualName == null && !mapAssetsToResources) return
         assetIndex.getAsJsonObject("objects").entrySet().forEach { (name, assetElement) ->
             val hash = assetElement.asJsonObject.get("hash").asString
             val source = AemilPaths.minecraftRoot.resolve("assets/objects/${hash.take(2)}/$hash")
             val targets = buildList {
                 if (virtualName != null) add(AemilPaths.minecraftRoot.resolve("assets/virtual/$virtualName/$name"))
-                if (mapAssetsToResources) add(AemilPaths.gameDirectory(gameVersion).resolve("resources/$name"))
+                if (mapAssetsToResources) add(AemilPaths.minecraftRoot.resolve("resources/$name"))
             }
             targets.forEach { target ->
                 val normalized = target.normalize()
                 val base = if (target.startsWith(AemilPaths.minecraftRoot.resolve("assets/"))) AemilPaths.minecraftRoot.resolve("assets")
-                else AemilPaths.gameDirectory(gameVersion)
+                else AemilPaths.minecraftRoot
                 require(normalized.startsWith(base)) { "Asset index contains an unsafe path" }
                 Files.createDirectories(normalized.parent)
                 if (Files.notExists(normalized)) {

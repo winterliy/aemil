@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "aemil-loader",
+  "id": "aemil-profile",
   "version": "${version}",
-  "name": "Aemil Loader",
-  "description": "Aemil's integrated Minecraft loader and client features.",
+  "name": "Aemil Profile",
+  "description": "Aemil [client]",
   "environment": "client",
   "entrypoints": {
     "client": [

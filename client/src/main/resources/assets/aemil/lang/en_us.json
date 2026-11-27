@@ -7,4 +7,7 @@
   "screen.aemil.zoom.default": "Default zoom: %s",
   "screen.aemil.zoom.minimum": "Minimum zoom: %s",
   "screen.aemil.zoom.maximum": "Maximum zoom: %s"
+  ,"screen.aemil.brightness.settings": "Aemil Brightness"
+  ,"screen.aemil.brightness.title": "Aemil Brightness"
+  ,"screen.aemil.brightness.value": "Brightness: %s"
 }

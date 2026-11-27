@@ -56,6 +56,7 @@ dependencies {
     implementation(architectury)
     implementation(forgeConfigApiPort)
     include("net.fabricmc:fabric-language-kotlin:${fabricLanguageKotlinVersion.get()}")
+    include("net.fabricmc.fabric-api:fabric-api:${fabricApiVersion.get()}")
     include(dynamicFps)
     include(clothConfig)
     include(modMenu)
@@ -87,7 +88,7 @@ tasks.withType<JavaCompile>().configureEach {
 loom {
     splitEnvironmentSourceSets()
     mods {
-        register("aemil-loader") {
+        register("aemil-profile") {
             sourceSet(sourceSets.main.get())
             sourceSet("client")
         }

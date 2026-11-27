@@ -17,7 +17,7 @@ internal object MinecraftVersions {
         val versions = JsonParser.parseString(response.body()).asJsonObject.getAsJsonArray("versions")
         return versions.mapNotNull { item ->
             val entry = item.asJsonObject
-            entry.get("id")?.asString?.takeIf { entry.get("type")?.asString in setOf("release", "snapshot") }
+            entry.get("id")?.asString?.takeIf { entry.get("type")?.asString == "release" }
         }
     }
 }

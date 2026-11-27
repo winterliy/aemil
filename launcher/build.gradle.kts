@@ -34,6 +34,7 @@ dependencies {
     implementation("org.jetbrains.compose.material3:material3:1.9.0")
     implementation("com.google.code.gson:gson:2.13.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    testImplementation(kotlin("test-junit"))
     add(phosphorBuiltin.name, "curse.maven:phosphor-372124:3832074")
     add(fabricLoaderBuiltin.name, "net.fabricmc:fabric-loader:${fabricLoaderDevVersion.get()}")
     add(fabricApiBuiltin.name, "net.fabricmc.fabric-api:fabric-api:${fabricApiDevVersion.get()}")
@@ -45,7 +46,7 @@ tasks.processResources {
     dependsOn(embeddedClientJar)
     from(embeddedClientJar.map { it.archiveFile }) {
         into("builtin")
-        rename { "aemil-loader.jar" }
+        rename { "aemil-profile.jar" }
     }
     from(phosphorBuiltin) {
         into("builtin")
@@ -71,6 +72,11 @@ tasks.withType<JavaCompile>().configureEach {
     options.release.set(25)
 }
 
+tasks.test {
+    systemProperty("aemil.minecraftRoot", layout.buildDirectory.dir("test-minecraft").get().asFile.absolutePath)
+    jvmArgs("--add-modules=jdk.httpserver")
+}
+
 tasks.register<Jar>("uberJar") {
     group = "build"
     description = "Build a runnable, platform-specific Aemil launcher JAR."
@@ -90,6 +96,7 @@ tasks.register<Jar>("uberJar") {
 compose.desktop {
     application {
         mainClass = "dev.aemil.launcher.MainKt"
+        jvmArgs += listOf("-Daemil.standalone=true")
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Exe)
             packageName = "Aemil"

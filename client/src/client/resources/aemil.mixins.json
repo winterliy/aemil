@@ -4,7 +4,9 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "CameraZoomMixin",
-    "MouseZoomMixin"
+    "MouseZoomMixin",
+    "LightmapBrightnessMixin",
+    "TitleScreenAemilMixin"
   ],
   "injectors": {
     "defaultRequire": 1
